@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>Thoon.AutoUpdaterNet</PackageId>
+    <Version>0.1.0</Version>
+    <Description>AutoUpdater.NET XML feed URL and Crash Guard lifecycle bridge for Thoon.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Thoon.Core\Thoon.Core.csproj" />
+  </ItemGroup>
+</Project>

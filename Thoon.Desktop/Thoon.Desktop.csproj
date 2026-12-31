@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>Thoon.Desktop</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Startup and exception reporting helpers for WinUI 3, WPF, Avalonia, .NET MAUI, and Unity.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Thoon.Core\Thoon.Core.csproj" />
+  </ItemGroup>
+</Project>
