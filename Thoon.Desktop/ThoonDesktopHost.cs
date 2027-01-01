@@ -48,64 +48,32 @@ public sealed class ThoonDesktopHost
 
     /// <summary>
     /// Reports app startup (<c>boot-ok</c>) once per process lifetime.
-    /// Safe to call from OnLaunched (WinUI 3), OnStartup (WPF), AppBuilder (Avalonia), or Awake (Unity).
     /// </summary>
     public async Task OnStartupAsync(CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref _started, 1) == 1) return;
-        await _client.ReportStartAsync(ct);
+        await _client.ReportStartAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Checks for updates using the underlying <see cref="ThoonClient"/>.
     /// </summary>
     public Task<ThoonUpdateResult> CheckForUpdatesAsync(CancellationToken ct = default) =>
-        _client.CheckUpdateAsync(ct);
+        _client.CheckUpdateAsync(ct: ct);
 
     /// <summary>
-    /// Hooks both <see cref="AppDomain.UnhandledException"/> and
+    /// Hooks <see cref="AppDomain.UnhandledException"/> and optionally
     /// <see cref="TaskScheduler.UnobservedTaskException"/> for Crash Guard reporting.
     /// </summary>
     public void AttachGlobalExceptionHandlers(bool includeUnobservedTasks = false)
     {
         if (Interlocked.Exchange(ref _attached, 1) == 1) return;
-
-        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-        {
-            if (args.ExceptionObject is Exception ex)
-                ReportExceptionSync(ex, "unhandled");
-        };
-
-        if (includeUnobservedTasks)
-        {
-            TaskScheduler.UnobservedTaskException += (_, args) =>
-            {
-                ReportExceptionSync(args.Exception, "unobserved_task");
-            };
-        }
+        ThoonClient.AttachCrashGuard(_client, _tag, includeUnobservedTasks);
     }
 
     /// <summary>
-    /// Forwards a UI-framework dispatcher exception (for example WPF <c>DispatcherUnhandledException</c>
-    /// or WinUI 3 <c>Application.UnhandledException</c>) to Crash Guard.
+    /// Forwards a UI-framework dispatcher exception to Crash Guard.
     /// </summary>
-    public async Task ReportExceptionAsync(Exception ex, string source = "ui", CancellationToken ct = default)
-    {
-        try
-        {
-            var topFrame = ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim() ?? "unknown";
-            await _client.ReportCrashAsync(
-                new ThoonCrashReport(ex.GetType().Name, ex.Message, $"{_tag}:{source}:{topFrame}"),
-                ct);
-        }
-        catch
-        {
-            // Never mask the original exception.
-        }
-    }
-
-    private void ReportExceptionSync(Exception ex, string source)
-    {
-        ReportExceptionAsync(ex, source).GetAwaiter().GetResult();
-    }
+    public Task ReportExceptionAsync(Exception ex, string source = "ui", CancellationToken ct = default) =>
+        ThoonClient.ReportExceptionAsync(_client, _tag, ex, source, ct);
 }

@@ -5,7 +5,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>Thoon.Velopack</PackageId>
     <Version>0.1.0</Version>
+    <Authors>Thoon</Authors>
     <Description>Velopack feed URL and Crash Guard lifecycle bridge for Thoon.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/thoon-dev/thoon-dotnet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Thoon.Core\Thoon.Core.csproj" />

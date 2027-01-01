@@ -1,16 +1,14 @@
 # Thoon SDK for .NET
 
-Update checks, verified downloads and Crash Guard reports for .NET 8 apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev). No NuGet dependencies.
-
-> [!WARNING]
-> Experimental, before v1. The API can still change. The packages are not on NuGet yet, so reference the projects from a clone of this repository.
+Update checks, verified downloads, changelogs, and Crash Guard reports for .NET 8 apps published with [Thoon](https://thoon-docs.thoon.workers.dev). Zero external runtime NuGet dependencies.
 
 | Project | For |
 | --- | --- |
-| [`Thoon.Core`](Thoon.Core) | The client, SHA-256 checks and Crash Guard |
-| [`Thoon.Velopack`](Thoon.Velopack) | Velopack feed address and Crash Guard |
-| [`Thoon.AutoUpdaterNet`](Thoon.AutoUpdaterNet) | AutoUpdater.NET feed address and Crash Guard |
-| [`Thoon.Desktop`](Thoon.Desktop) | Start and exception reports for WinUI 3, WPF, Avalonia, MAUI, Unity and Godot |
+| [`Thoon.Core`](Thoon.Core) | The client (`IDisposable`), manual redirect safety, streaming SHA-256 downloads, changelogs, and Crash Guard |
+| [`Thoon.Velopack`](Thoon.Velopack) | Velopack feed address and Crash Guard bridge |
+| [`Thoon.AutoUpdaterNet`](Thoon.AutoUpdaterNet) | AutoUpdater.NET feed address and Crash Guard bridge |
+| [`Thoon.Desktop`](Thoon.Desktop) | Start and exception reports for WinUI 3, WPF, Avalonia, MAUI, Unity, and Godot |
+| [`Thoon.Tests`](Thoon.Tests) | xUnit test suite |
 
 ```bash
 git clone https://github.com/thoon-dev/thoon-dotnet
@@ -20,29 +18,34 @@ dotnet add reference thoon-dotnet/Thoon.Core/Thoon.Core.csproj
 ```csharp
 using Thoon.Sdk;
 
-var client = new ThoonClient(new ThoonOptions
+using var client = new ThoonClient(new ThoonOptions
 {
     Org = "acme",
     Project = "desktop",
     CurrentVersion = "1.2.0",
-    BaseUrl = "https://thoon-api.thoon.workers.dev",
 });
 
 var update = await client.CheckUpdateAsync();
-if (update is { Status: "available", Asset: { } asset })
+if (update is { Status: ThoonUpdateStatus.Available, Asset: { } asset })
 {
-    // Throws if the SHA-256 differs
-    byte[] file = await client.DownloadVerifiedAsync(asset);
+    // Streams to a temp file, verifies SHA-256, and atomically moves into place.
+    await client.DownloadVerifiedToFileAsync(asset, "update.zip");
 }
+else if (update.Status == ThoonUpdateStatus.ManualUpdateRequired)
+{
+    Console.WriteLine($"Upgrade to {update.ManualUpdate?.MinimumVersion}: {update.ManualUpdate?.Notes}");
+}
+
+var changelog = await client.GetChangelogAsync(limit: 10);
 await client.ReportStartAsync();
 ```
 
-`BaseUrl` defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
+When passing a custom `HttpClient`, disable automatic redirects (`AllowAutoRedirect = false`) on its handler so `ThoonClient` can strip auth headers across origins and refuse HTTPS-to-HTTP downgrades.
 
-## Build
+## Test
 
 ```bash
-dotnet build Thoon.Sdk.sln
+dotnet test Thoon.Sdk.sln -c Release
 ```
 
 ## Other languages

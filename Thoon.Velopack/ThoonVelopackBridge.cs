@@ -9,7 +9,7 @@ namespace Thoon.Velopack;
 public sealed class ThoonVelopackBridge
 {
     private readonly ThoonClient _client;
-    private bool _started;
+    private int _started;
 
     public ThoonVelopackBridge(ThoonClient client)
     {
@@ -32,23 +32,18 @@ public sealed class ThoonVelopackBridge
     /// <summary>
     /// Builds the base Velopack feed URL for a Thoon project and channel.
     /// </summary>
-    public static string BuildFeedUrl(ThoonOptions options, string? channel = null)
-    {
-        var ch = string.IsNullOrWhiteSpace(channel) ? options.Channel : channel;
-        if (!string.IsNullOrWhiteSpace(options.FeedBaseUrl))
-            return $"{options.FeedBaseUrl.TrimEnd('/')}/ch/{Uri.EscapeDataString(ch)}";
-        return $"{options.BaseUrl.TrimEnd('/')}/u/{Uri.EscapeDataString(options.Org)}/{Uri.EscapeDataString(options.Project)}/ch/{Uri.EscapeDataString(ch)}";
-    }
+    public static string BuildFeedUrl(ThoonOptions options, string? channel = null) =>
+        ThoonClient.BuildFeedBaseUrl(options, channel);
 
     /// <summary>
     /// Builds the platform-specific Velopack JSON manifest URL.
     /// </summary>
     public static string BuildManifestUrl(ThoonOptions options, string? platform = null, string? channel = null)
     {
-        var target = (platform ?? options.Platform ?? "windows").Trim().ToLowerInvariant();
+        var target = ThoonClient.NormalizePlatform(platform ?? options.Platform ?? "windows");
         var file = target switch
         {
-            "darwin" or "osx" or "mac" or "macos" => "releases.osx.json",
+            "darwin" => "releases.osx.json",
             "linux" => "releases.linux.json",
             _ => "releases.win.json",
         };
@@ -60,38 +55,19 @@ public sealed class ThoonVelopackBridge
     /// </summary>
     public async Task OnAppStartedAsync(CancellationToken ct = default)
     {
-        if (_started) return;
-        await _client.ReportStartAsync(ct);
-        _started = true;
+        if (Interlocked.Exchange(ref _started, 1) == 1) return;
+        await _client.ReportStartAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Attaches an unhandled exception handler that tags crashes for Velopack-distributed apps.
     /// </summary>
-    public void AttachCrashGuard()
-    {
-        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-        {
-            if (args.ExceptionObject is not Exception ex) return;
-            ReportExceptionAsync(ex, "unhandled").GetAwaiter().GetResult();
-        };
-    }
+    public void AttachCrashGuard() =>
+        ThoonClient.AttachCrashGuard(_client, "velopack", includeUnobservedTasks: false);
 
     /// <summary>
     /// Reports a Velopack update or runtime exception without masking the caller's error path.
     /// </summary>
-    public async Task ReportExceptionAsync(Exception ex, string stage = "runtime", CancellationToken ct = default)
-    {
-        try
-        {
-            var topFrame = ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim() ?? "unknown";
-            await _client.ReportCrashAsync(
-                new ThoonCrashReport(ex.GetType().Name, ex.Message, $"velopack:{stage}:{topFrame}"),
-                ct);
-        }
-        catch
-        {
-            // Never mask the original exception.
-        }
-    }
+    public Task ReportExceptionAsync(Exception ex, string stage = "runtime", CancellationToken ct = default) =>
+        ThoonClient.ReportExceptionAsync(_client, "velopack", ex, stage, ct);
 }
