@@ -1,6 +1,7 @@
 <Project>
   <PropertyGroup>
     <Authors>Thoon</Authors>
+    <PackageProjectUrl>https://docs.thoon.dev</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/thoon-dev/thoon-dotnet</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
