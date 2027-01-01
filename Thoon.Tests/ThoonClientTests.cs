@@ -337,4 +337,281 @@ public sealed class ThoonClientTests
         Assert.Equal("1.0.1", doc.RootElement.GetProperty("rollbackFromVersion").GetString());
         Assert.Equal("ota_rollback", doc.RootElement.GetProperty("rebootReason").GetString());
     }
+
+    [Fact]
+    public async Task Redirect_HopLimit_EdgeLocations_AndPostMethods()
+    {
+        // 5 redirects succeed
+        using (var http5 = new HttpClient(new StubHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/hop/5", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            var next = path.Contains("/hop/", StringComparison.Ordinal)
+                ? $"/hop/{int.Parse(path.Split('/').Last()) + 1}"
+                : "/hop/1";
+            var res = new HttpResponseMessage(HttpStatusCode.Found);
+            res.Headers.Location = new Uri(next, UriKind.Relative);
+            return Task.FromResult(res);
+        })))
+        {
+            using var client5 = new ThoonClient(BaseOptions(), http5);
+            var r = await client5.CheckUpdateAsync();
+            Assert.Equal(ThoonUpdateStatus.Current, r.Status);
+        }
+
+        // 6th redirect throws
+        using (var http6 = new HttpClient(new StubHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            var next = path.Contains("/hop/", StringComparison.Ordinal)
+                ? $"/hop/{int.Parse(path.Split('/').Last()) + 1}"
+                : "/hop/1";
+            var res = new HttpResponseMessage(HttpStatusCode.Found);
+            res.Headers.Location = new Uri(next, UriKind.Relative);
+            return Task.FromResult(res);
+        })))
+        {
+            using var client6 = new ThoonClient(BaseOptions(), http6);
+            await Assert.ThrowsAsync<HttpRequestException>(() => client6.CheckUpdateAsync());
+        }
+
+        // Missing Location, non-HTTP(S) scheme, userinfo, and loopback -> remote HTTP
+        var badLocations = new Uri?[]
+        {
+            null,
+            new Uri("file:///etc/passwd"),
+            new Uri("https://user:pass@cdn.example.com/a"),
+            new Uri("http://evil.example/a"),
+        };
+        foreach (var loc in badLocations)
+        {
+            using var badHttp = new HttpClient(new StubHandler((_, _) =>
+            {
+                var res = new HttpResponseMessage(HttpStatusCode.Found);
+                if (loc is not null) res.Headers.Location = loc;
+                return Task.FromResult(res);
+            }));
+            using var badClient = new ThoonClient(BaseOptions(baseUrl: "http://127.0.0.1:8080"), badHttp);
+            await Assert.ThrowsAsync<HttpRequestException>(() => badClient.CheckUpdateAsync());
+        }
+
+        // POST 301/302/303 -> GET without body; 307/308 preserve POST and body
+        foreach (var status in new[] { HttpStatusCode.MovedPermanently, HttpStatusCode.Found, HttpStatusCode.SeeOther })
+        {
+            var seen = new List<(HttpMethod Method, bool HasBody)>();
+            using var postHttp = new HttpClient(new StubHandler((req, _) =>
+            {
+                seen.Add((req.Method, req.Content is not null));
+                if (seen.Count == 1)
+                {
+                    var res = new HttpResponseMessage(status);
+                    res.Headers.Location = new Uri("https://api.thoon.dev/final");
+                    return Task.FromResult(res);
+                }
+                return Task.FromResult(JsonResponse(HttpStatusCode.Accepted, """{"accepted":true}"""));
+            }));
+            using var postClient = new ThoonClient(BaseOptions(), postHttp);
+            await postClient.ReportStartAsync();
+            Assert.Equal(2, seen.Count);
+            Assert.Equal(HttpMethod.Post, seen[0].Method);
+            Assert.True(seen[0].HasBody);
+            Assert.Equal(HttpMethod.Get, seen[1].Method);
+            Assert.False(seen[1].HasBody);
+        }
+
+        foreach (var status in new[] { HttpStatusCode.TemporaryRedirect, HttpStatusCode.PermanentRedirect })
+        {
+            var seen = new List<(HttpMethod Method, bool HasBody)>();
+            using var postHttp = new HttpClient(new StubHandler((req, _) =>
+            {
+                seen.Add((req.Method, req.Content is not null));
+                if (seen.Count == 1)
+                {
+                    var res = new HttpResponseMessage(status);
+                    res.Headers.Location = new Uri("https://api.thoon.dev/final");
+                    return Task.FromResult(res);
+                }
+                return Task.FromResult(JsonResponse(HttpStatusCode.Accepted, """{"accepted":true}"""));
+            }));
+            using var postClient = new ThoonClient(BaseOptions(), postHttp);
+            await postClient.ReportStartAsync();
+            Assert.Equal(2, seen.Count);
+            Assert.Equal(HttpMethod.Post, seen[0].Method);
+            Assert.Equal(HttpMethod.Post, seen[1].Method);
+            Assert.True(seen[1].HasBody);
+        }
+    }
+
+    [Fact]
+    public async Task Errors_429RetryAfter_5xx_MalformedJson_AndOversized()
+    {
+        // 429 with delta-seconds
+        using (var http429 = new HttpClient(new StubHandler((_, _) =>
+        {
+            var res = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("slow down", Encoding.UTF8, "text/plain"),
+            };
+            res.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(45));
+            return Task.FromResult(res);
+        })))
+        {
+            using var client = new ThoonClient(BaseOptions(), http429);
+            var ex = await Assert.ThrowsAsync<ThoonHttpException>(() => client.CheckUpdateAsync());
+            Assert.Equal(HttpStatusCode.TooManyRequests, ex.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(45), ex.RetryAfter);
+            Assert.Equal("slow down", ex.ResponseBody);
+        }
+
+        // 429 with HTTP-date
+        using (var http429Date = new HttpClient(new StubHandler((_, _) =>
+        {
+            var res = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            res.Headers.RetryAfter = new RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddSeconds(120));
+            return Task.FromResult(res);
+        })))
+        {
+            using var client = new ThoonClient(BaseOptions(), http429Date);
+            var ex = await Assert.ThrowsAsync<ThoonHttpException>(() => client.CheckUpdateAsync());
+            Assert.NotNull(ex.RetryAfter);
+            Assert.True(ex.RetryAfter!.Value.TotalSeconds > 100);
+        }
+
+        // 503
+        using (var http503 = new HttpClient(new StubHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)))))
+        {
+            using var client = new ThoonClient(BaseOptions(), http503);
+            var ex = await Assert.ThrowsAsync<ThoonHttpException>(() => client.CheckUpdateAsync());
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+        }
+
+        // Malformed JSON
+        using (var httpBad = new HttpClient(new StubHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.OK, "{not-json")))))
+        {
+            using var client = new ThoonClient(BaseOptions(), httpBad);
+            await Assert.ThrowsAsync<InvalidDataException>(() => client.CheckUpdateAsync());
+        }
+
+        // Oversized > 1 MiB
+        var bigBytes = new byte[(1024 * 1024) + 64];
+        using (var httpBig = new HttpClient(new StubHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(bigBytes),
+            }))))
+        {
+            using var client = new ThoonClient(BaseOptions(), httpBig);
+            await Assert.ThrowsAsync<InvalidDataException>(() => client.CheckUpdateAsync());
+        }
+    }
+
+    [Fact]
+    public async Task ZeroTelemetry_Symmetric202And204_AndChangelog304_AndFoldedSkew()
+    {
+        // 202 zero_telemetry on crash disables start too
+        var calls202 = 0;
+        using (var http202 = new HttpClient(new StubHandler((_, _) =>
+        {
+            calls202++;
+            return Task.FromResult(JsonResponse(HttpStatusCode.Accepted, """{"accepted":false,"reason":"zero_telemetry"}"""));
+        })))
+        {
+            using var client = new ThoonClient(BaseOptions(), http202);
+            await client.ReportCrashAsync(new ThoonCrashReport("Err", "boom"));
+            await client.ReportStartAsync();
+            Assert.Equal(1, calls202);
+        }
+
+        // 204 on start disables crash too
+        var calls204 = 0;
+        using (var http204 = new HttpClient(new StubHandler((_, _) =>
+        {
+            calls204++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+        })))
+        {
+            using var client = new ThoonClient(BaseOptions(), http204);
+            await client.ReportStartAsync();
+            await client.ReportCrashAsync(new ThoonCrashReport("Err", "boom"));
+            Assert.Equal(1, calls204);
+        }
+
+        // Changelog 304 + folded skew headers
+        var clCalls = 0;
+        using (var httpCl = new HttpClient(new StubHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/changelog.json", StringComparison.Ordinal))
+            {
+                clCalls++;
+                if (clCalls == 2)
+                {
+                    Assert.True(req.Headers.TryGetValues("If-None-Match", out var vals) && vals.First() == "\"cl-1\"");
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
+                }
+                var res = JsonResponse(HttpStatusCode.OK, """{"channel":"stable","releases":[],"nextCursor":null}""");
+                res.Headers.ETag = new EntityTagHeaderValue("\"cl-1\"");
+                return Task.FromResult(res);
+            }
+            var skewRes = new HttpResponseMessage(HttpStatusCode.NoContent);
+            skewRes.Headers.TryAddWithoutValidation("X-Thoon-Min-Version", "1.4.0, 1.4.0");
+            skewRes.Headers.TryAddWithoutValidation("X-Thoon-Skew-Status", "behind, behind");
+            skewRes.Headers.TryAddWithoutValidation("X-Thoon-Offered", "1, 1");
+            return Task.FromResult(skewRes);
+        })))
+        {
+            using var client = new ThoonClient(BaseOptions(), httpCl);
+            var p1 = await client.GetChangelogAsync();
+            Assert.False(p1.NotModified);
+            var p2 = await client.GetChangelogAsync();
+            Assert.True(p2.NotModified);
+            Assert.Equal("\"cl-1\"", p2.ETag);
+
+            var check = await client.CheckUpdateAsync();
+            Assert.Equal("1.4.0", check.Skew?.MinVersion);
+            Assert.Equal("behind", check.Skew?.Status);
+            Assert.Equal(true, check.Skew?.Offered);
+        }
+    }
+
+    [Fact]
+    public async Task SelectAsset_NullSafe_PiiScrubbing_AndDisposeIdempotent()
+    {
+        Assert.Equal("any", ThoonClient.NormalizePlatform(null));
+        Assert.Equal("windows", ThoonClient.NormalizePlatform("win64"));
+        Assert.Equal("universal", ThoonClient.NormalizeArch(null));
+
+        var nullAsset = new ThoonAsset(null, null, "full", "main", "any.bin", null, "https://api.thoon.dev/r/any");
+        var picked = ThoonClient.SelectAsset([nullAsset], "linux", "x86_64");
+        Assert.Equal("any.bin", picked?.FileName);
+
+        string? crashBody = null;
+        using var http = new HttpClient(new StubHandler(async (req, ct) =>
+        {
+            crashBody = await req.Content!.ReadAsStringAsync(ct);
+            return JsonResponse(HttpStatusCode.Accepted, """{"accepted":true}""");
+        }));
+
+        var client = new ThoonClient(BaseOptions(), http);
+        await client.ReportCrashAsync(new ThoonCrashReport(
+            "InvalidOperationException",
+            @"Failed for alice@example.com with Bearer tok_secret at C:\Users\alice\app.cs",
+            "sig:/Users/bob/src/main.cs",
+            "at /home/carol/app/Program.cs:42"));
+
+        Assert.NotNull(crashBody);
+        Assert.DoesNotContain("alice@example.com", crashBody!);
+        Assert.DoesNotContain("tok_secret", crashBody!);
+        Assert.DoesNotContain("alice", crashBody!);
+        Assert.DoesNotContain("/Users/bob/", crashBody!);
+        Assert.DoesNotContain("/home/carol/", crashBody!);
+        Assert.Contains("[REDACTED_EMAIL]", crashBody!);
+        Assert.Contains("Bearer [REDACTED]", crashBody!);
+
+        // Dispose is idempotent
+        client.Dispose();
+        client.Dispose();
+    }
 }

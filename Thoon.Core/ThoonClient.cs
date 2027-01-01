@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
@@ -5,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace Thoon.Sdk;
 
@@ -23,6 +25,7 @@ public sealed class ThoonOptions
     public string? LicenseKey { get; init; }
     public string BaseUrl { get; init; } = "https://api.thoon.dev";
     public string? FeedBaseUrl { get; init; }
+    public TimeSpan DownloadTimeout { get; init; } = TimeSpan.FromMinutes(5);
 }
 
 public enum ThoonUpdateStatus
@@ -33,9 +36,29 @@ public enum ThoonUpdateStatus
     ManualUpdateRequired,
 }
 
+public sealed class ThoonHttpException : HttpRequestException
+{
+    public string? ResponseBody { get; }
+    public TimeSpan? RetryAfter { get; }
+
+    public ThoonHttpException(
+        HttpStatusCode statusCode,
+        string? responseBody = null,
+        TimeSpan? retryAfter = null,
+        string? message = null)
+        : base(
+            message ?? $"Response status code does not indicate success: {(int)statusCode} ({statusCode}).",
+            null,
+            statusCode)
+    {
+        ResponseBody = responseBody;
+        RetryAfter = retryAfter;
+    }
+}
+
 public sealed record ThoonAsset(
-    [property: JsonPropertyName("platform")] string Platform,
-    [property: JsonPropertyName("arch")] string Arch,
+    [property: JsonPropertyName("platform")] string? Platform,
+    [property: JsonPropertyName("arch")] string? Arch,
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("component")] string? Component,
     [property: JsonPropertyName("fileName")] string FileName,
@@ -65,7 +88,8 @@ public sealed record ThoonUpdateResult(
 public sealed record ThoonCrashReport(
     string ErrorType,
     string Message,
-    string? Signature = null);
+    string? Signature = null,
+    string? Stack = null);
 
 public sealed record ReportStartOptions(
     string? Campaign = null,
@@ -112,10 +136,20 @@ public sealed class ThoonClient : IDisposable
 {
     private const int MaxRedirects = 5;
     private const int MaxJsonBytes = 1024 * 1024;
+    private const int MaxErrorBodyBytes = 4096;
+    private const int MaxCacheEntries = 64;
     private static readonly TimeSpan MetadataTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan TelemetryTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CrashHookTimeout = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DefaultDownloadTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
+
+    private static readonly Regex PiiBearerRegex = new(@"Bearer\s+[A-Za-z0-9._~+/=-]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex PiiMacHomeRegex = new(@"/Users/[^/\s:]+/", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex PiiLinuxHomeRegex = new(@"/home/[^/\s:]+/", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex PiiWinHomeRegex = new(@"[A-Za-z]:\\Users\\[^\\\s:]+\\", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex PiiEmailRegex = new(@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", RegexOptions.Compiled, RegexTimeout);
 
     private readonly ThoonOptions _opts;
     private readonly HttpClient _http;
@@ -128,9 +162,12 @@ public sealed class ThoonClient : IDisposable
     private readonly string? _feedBaseUrl;
     private readonly string _platform;
     private readonly string _arch;
+    private readonly TimeSpan _downloadTimeout;
     private readonly object _cacheLock = new();
     private readonly Dictionary<string, (string ETag, ThoonRelease? Release)> _updateCache = new();
+    private readonly Queue<string> _updateCacheOrder = new();
     private readonly Dictionary<string, string> _changelogEtags = new();
+    private readonly Queue<string> _changelogEtagOrder = new();
     private volatile bool _telemetryDisabled;
     private int _disposed;
 
@@ -176,6 +213,9 @@ public sealed class ThoonClient : IDisposable
         _arch = string.IsNullOrWhiteSpace(options.Arch)
             ? DetectArch()
             : NormalizeArch(options.Arch);
+        _downloadTimeout = options.DownloadTimeout > TimeSpan.Zero
+            ? options.DownloadTimeout
+            : DefaultDownloadTimeout;
 
         _opts = new ThoonOptions
         {
@@ -189,6 +229,7 @@ public sealed class ThoonClient : IDisposable
             LicenseKey = options.LicenseKey,
             BaseUrl = _baseUrl,
             FeedBaseUrl = _feedBaseUrl,
+            DownloadTimeout = _downloadTimeout,
         };
 
         if (httpClient is null)
@@ -196,6 +237,8 @@ public sealed class ThoonClient : IDisposable
             var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,
+                UseCookies = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
                 ConnectTimeout = ConnectTimeout,
             };
             _http = new HttpClient(handler, disposeHandler: true)
@@ -258,15 +301,19 @@ public sealed class ThoonClient : IDisposable
         var feedBase = BuildFeedBaseUrl(_opts, channel);
         var url = $"{feedBase}/generic.json?platform={Uri.EscapeDataString(_platform)}&arch={Uri.EscapeDataString(_arch)}&currentVersion={Uri.EscapeDataString(_currentVersion)}";
 
-        string? etagToSend = ifNoneMatch;
+        string? etagToSend = string.IsNullOrWhiteSpace(ifNoneMatch) ? null : ifNoneMatch.Trim();
         ThoonRelease? cachedRelease = null;
-        if (etagToSend is null)
+        lock (_cacheLock)
         {
-            lock (_cacheLock)
+            if (_updateCache.TryGetValue(url, out var cached))
             {
-                if (_updateCache.TryGetValue(url, out var cached))
+                if (etagToSend is null)
                 {
                     etagToSend = cached.ETag;
+                    cachedRelease = cached.Release;
+                }
+                else if (string.Equals(etagToSend, cached.ETag, StringComparison.Ordinal))
+                {
                     cachedRelease = cached.Release;
                 }
             }
@@ -292,12 +339,15 @@ public sealed class ThoonClient : IDisposable
 
         if (res.StatusCode == HttpStatusCode.NotModified)
         {
-            var cachedAsset = cachedRelease is null
+            var matchedRelease = (responseEtag is null || string.Equals(responseEtag, etagToSend, StringComparison.Ordinal))
+                ? cachedRelease
+                : null;
+            var cachedAsset = matchedRelease is null
                 ? null
-                : SelectAsset(cachedRelease.Assets, _platform, _arch);
+                : SelectAsset(matchedRelease.Assets, _platform, _arch);
             return new ThoonUpdateResult(
                 ThoonUpdateStatus.NotModified,
-                Release: cachedRelease,
+                Release: matchedRelease,
                 Asset: cachedAsset,
                 Skew: skew,
                 ETag: responseEtag ?? etagToSend);
@@ -313,7 +363,7 @@ public sealed class ThoonClient : IDisposable
                 ETag: responseEtag);
         }
 
-        res.EnsureSuccessStatusCode();
+        await EnsureSuccessOrThrowAsync(res, cts.Token).ConfigureAwait(false);
 
         var jsonBytes = await ReadBoundedBytesAsync(res.Content, MaxJsonBytes, cts.Token).ConfigureAwait(false);
         ThoonRelease? release;
@@ -338,6 +388,12 @@ public sealed class ThoonClient : IDisposable
         {
             lock (_cacheLock)
             {
+                if (!_updateCache.ContainsKey(url))
+                {
+                    while (_updateCache.Count >= MaxCacheEntries && _updateCacheOrder.TryDequeue(out var oldest))
+                        _updateCache.Remove(oldest);
+                    _updateCacheOrder.Enqueue(url);
+                }
                 _updateCache[url] = (responseEtag, sanitizedRelease);
             }
         }
@@ -353,6 +409,9 @@ public sealed class ThoonClient : IDisposable
     public async Task<byte[]> DownloadVerifiedAsync(ThoonAsset asset, CancellationToken ct = default)
     {
         var expectedHex = ValidateAssetForDownload(asset);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(_downloadTimeout);
+
         using var res = await SendFollowingRedirectsAsync(
             new Uri(asset.Url),
             HttpMethod.Get,
@@ -360,15 +419,15 @@ public sealed class ThoonClient : IDisposable
             includeLicense: false,
             includeDeviceId: false,
             ifNoneMatch: null,
-            ct).ConfigureAwait(false);
-        res.EnsureSuccessStatusCode();
+            cts.Token).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(res, cts.Token).ConfigureAwait(false);
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var stream = await res.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
         using var memory = new MemoryStream();
         var buffer = new byte[81920];
         int read;
-        while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        while ((read = await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false)) > 0)
         {
             hasher.AppendData(buffer, 0, read);
             memory.Write(buffer, 0, read);
@@ -393,6 +452,9 @@ public sealed class ThoonClient : IDisposable
         Directory.CreateDirectory(dir);
         var tmpPath = Path.Combine(dir, $".thoon-{Guid.NewGuid():N}.tmp");
 
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(_downloadTimeout);
+
         try
         {
             using var res = await SendFollowingRedirectsAsync(
@@ -402,11 +464,11 @@ public sealed class ThoonClient : IDisposable
                 includeLicense: false,
                 includeDeviceId: false,
                 ifNoneMatch: null,
-                ct).ConfigureAwait(false);
-            res.EnsureSuccessStatusCode();
+                cts.Token).ConfigureAwait(false);
+            await EnsureSuccessOrThrowAsync(res, cts.Token).ConfigureAwait(false);
 
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using (var remoteStream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var remoteStream = await res.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
             await using (var fileStream = new FileStream(
                 tmpPath,
                 FileMode.CreateNew,
@@ -417,12 +479,12 @@ public sealed class ThoonClient : IDisposable
             {
                 var buffer = new byte[81920];
                 int read;
-                while ((read = await remoteStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                while ((read = await remoteStream.ReadAsync(buffer, cts.Token).ConfigureAwait(false)) > 0)
                 {
                     hasher.AppendData(buffer, 0, read);
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), cts.Token).ConfigureAwait(false);
                 }
-                await fileStream.FlushAsync(ct).ConfigureAwait(false);
+                await fileStream.FlushAsync(cts.Token).ConfigureAwait(false);
             }
 
             VerifyDigest(hasher.GetHashAndReset(), expectedHex);
@@ -461,27 +523,7 @@ public sealed class ThoonClient : IDisposable
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TelemetryTimeout);
-        using var res = await PostReportAsync("boot-ok", payload, cts.Token).ConfigureAwait(false);
-        if (res.StatusCode == HttpStatusCode.Accepted)
-        {
-            try
-            {
-                var body = await ReadBoundedBytesAsync(res.Content, 16 * 1024, cts.Token).ConfigureAwait(false);
-                using var doc = JsonDocument.Parse(body);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                    doc.RootElement.TryGetProperty("accepted", out var accepted) &&
-                    accepted.ValueKind == JsonValueKind.False &&
-                    doc.RootElement.TryGetProperty("reason", out var reason) &&
-                    string.Equals(reason.GetString(), "zero_telemetry", StringComparison.Ordinal))
-                {
-                    _telemetryDisabled = true;
-                }
-            }
-            catch
-            {
-                // Ignore malformed telemetry response bodies.
-            }
-        }
+        await PostReportAsync("boot-ok", payload, cts.Token).ConfigureAwait(false);
     }
 
     public async Task ReportCrashAsync(ThoonCrashReport report, CancellationToken ct = default)
@@ -495,17 +537,17 @@ public sealed class ThoonClient : IDisposable
             ["channel"] = _channel,
             ["platform"] = _platform,
             ["arch"] = _arch,
-            ["errorType"] = report.ErrorType,
-            ["message"] = report.Message,
+            ["errorType"] = ScrubPii(report.ErrorType ?? "Error", 256),
+            ["message"] = ScrubPii(report.Message ?? string.Empty, 2048),
         };
         if (!string.IsNullOrWhiteSpace(report.Signature))
-            payload["signature"] = report.Signature;
+            payload["signature"] = ScrubPii(report.Signature, 256);
+        if (!string.IsNullOrWhiteSpace(report.Stack))
+            payload["stack"] = ScrubPii(report.Stack, 16384);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TelemetryTimeout);
-        using var res = await PostReportAsync(null, payload, cts.Token).ConfigureAwait(false);
-        if (res.StatusCode == HttpStatusCode.NoContent)
-            _telemetryDisabled = true;
+        await PostReportAsync(null, payload, cts.Token).ConfigureAwait(false);
     }
 
     public async Task<ThoonChangelogPage> GetChangelogAsync(
@@ -552,7 +594,7 @@ public sealed class ThoonClient : IDisposable
                 NotModified: true);
         }
 
-        res.EnsureSuccessStatusCode();
+        await EnsureSuccessOrThrowAsync(res, cts.Token).ConfigureAwait(false);
         var jsonBytes = await ReadBoundedBytesAsync(res.Content, MaxJsonBytes, cts.Token).ConfigureAwait(false);
         ThoonChangelogPage? page;
         try
@@ -576,6 +618,12 @@ public sealed class ThoonClient : IDisposable
         {
             lock (_cacheLock)
             {
+                if (!_changelogEtags.ContainsKey(url))
+                {
+                    while (_changelogEtags.Count >= MaxCacheEntries && _changelogEtagOrder.TryDequeue(out var oldest))
+                        _changelogEtags.Remove(oldest);
+                    _changelogEtagOrder.Enqueue(url);
+                }
                 _changelogEtags[url] = responseEtag;
             }
         }
@@ -628,7 +676,11 @@ public sealed class ThoonClient : IDisposable
         {
             var topFrame = ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim() ?? "unknown";
             await client.ReportCrashAsync(
-                new ThoonCrashReport(ex.GetType().Name, ex.Message, $"{tag}:{stage}:{topFrame}"),
+                new ThoonCrashReport(
+                    ex.GetType().Name,
+                    ex.Message,
+                    $"{tag}:{stage}:{topFrame}",
+                    ex.StackTrace),
                 ct).ConfigureAwait(false);
         }
         catch
@@ -651,7 +703,33 @@ public sealed class ThoonClient : IDisposable
         }
     }
 
-    private async Task<HttpResponseMessage> PostReportAsync(
+    internal static string ScrubPii(string text, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        var cleaned = PiiBearerRegex.Replace(text, "Bearer [REDACTED]");
+        cleaned = PiiMacHomeRegex.Replace(cleaned, "/Users/[REDACTED]/");
+        cleaned = PiiLinuxHomeRegex.Replace(cleaned, "/home/[REDACTED]/");
+        cleaned = PiiWinHomeRegex.Replace(cleaned, @"C:\Users\[REDACTED]\");
+        cleaned = PiiEmailRegex.Replace(cleaned, "[REDACTED_EMAIL]");
+
+        var utf8 = Encoding.UTF8.GetBytes(cleaned);
+        if (utf8.Length <= maxBytes) return cleaned;
+
+        var len = maxBytes;
+        while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80)
+            len--;
+        if (len > 0 && (utf8[len - 1] & 0x80) != 0)
+        {
+            // Avoid slicing a multi-byte lead byte at the boundary.
+            var lead = utf8[len - 1];
+            int seqLen = (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : 4;
+            if (len - 1 + seqLen > maxBytes)
+                len--;
+        }
+        return Encoding.UTF8.GetString(utf8, 0, len);
+    }
+
+    private async Task PostReportAsync(
         string? suffix,
         Dictionary<string, object?> payload,
         CancellationToken ct)
@@ -668,8 +746,44 @@ public sealed class ThoonClient : IDisposable
             includeDeviceId: true,
             ifNoneMatch: null,
             ct).ConfigureAwait(false);
-        res.EnsureSuccessStatusCode();
-        return res;
+        try
+        {
+            if (res.StatusCode == HttpStatusCode.NoContent)
+            {
+                _telemetryDisabled = true;
+                return;
+            }
+
+            await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+
+            if (res.StatusCode == HttpStatusCode.Accepted)
+            {
+                try
+                {
+                    var body = await ReadBoundedBytesAsync(res.Content, 16 * 1024, ct).ConfigureAwait(false);
+                    if (body.Length > 0)
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                            doc.RootElement.TryGetProperty("accepted", out var accepted) &&
+                            accepted.ValueKind == JsonValueKind.False &&
+                            doc.RootElement.TryGetProperty("reason", out var reason) &&
+                            string.Equals(reason.GetString(), "zero_telemetry", StringComparison.Ordinal))
+                        {
+                            _telemetryDisabled = true;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed telemetry response bodies.
+                }
+            }
+        }
+        finally
+        {
+            res.Dispose();
+        }
     }
 
     private async Task<HttpResponseMessage> SendFollowingRedirectsAsync(
@@ -708,6 +822,13 @@ public sealed class ThoonClient : IDisposable
                 if (includeLicense && !string.IsNullOrWhiteSpace(_opts.LicenseKey))
                     req.Headers.TryAddWithoutValidation("X-License-Key", _opts.LicenseKey);
             }
+            else
+            {
+                req.Headers.Remove("Authorization");
+                req.Headers.Remove("Cookie");
+                req.Headers.Remove("X-Device-Id");
+                req.Headers.Remove("X-License-Key");
+            }
 
             if (!string.IsNullOrWhiteSpace(ifNoneMatch) && method == HttpMethod.Get)
                 req.Headers.TryAddWithoutValidation("If-None-Match", ifNoneMatch);
@@ -732,11 +853,14 @@ public sealed class ThoonClient : IDisposable
             {
                 throw new HttpRequestException("Refused insecure HTTPS to HTTP redirect.");
             }
+            if (!IsTrustedUrl(nextUri.AbsoluteUri))
+                throw new HttpRequestException($"Refused untrusted redirect URL: {nextUri.AbsoluteUri}");
 
-            if (!IsSameOrigin(currentUri, nextUri))
+            if (!IsSameOrigin(initialUri, nextUri))
                 sameOrigin = false;
 
-            if (code == 303 || ((code == 301 || code == 302) && method == HttpMethod.Post))
+            if ((code == 303 && method != HttpMethod.Get && method != HttpMethod.Head) ||
+                ((code == 301 || code == 302) && method == HttpMethod.Post))
             {
                 method = HttpMethod.Get;
                 body = null;
@@ -746,6 +870,57 @@ public sealed class ThoonClient : IDisposable
         }
 
         throw new HttpRequestException($"Exceeded maximum redirect limit ({MaxRedirects}).");
+    }
+
+    private static async Task EnsureSuccessOrThrowAsync(HttpResponseMessage res, CancellationToken ct)
+    {
+        if (res.IsSuccessStatusCode) return;
+        var body = await ReadErrorSnippetAsync(res.Content, MaxErrorBodyBytes, ct).ConfigureAwait(false);
+        TimeSpan? retryAfter = res.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable
+            ? ParseRetryAfter(res)
+            : null;
+        throw new ThoonHttpException(res.StatusCode, body, retryAfter);
+    }
+
+    internal static TimeSpan? ParseRetryAfter(HttpResponseMessage res, DateTimeOffset? now = null)
+    {
+        var refTime = now ?? DateTimeOffset.UtcNow;
+        var header = res.Headers.RetryAfter;
+        if (header is not null)
+        {
+            if (header.Delta.HasValue)
+                return header.Delta.Value < TimeSpan.Zero ? TimeSpan.Zero : header.Delta.Value;
+            if (header.Date.HasValue)
+            {
+                var diff = header.Date.Value - refTime;
+                return diff < TimeSpan.Zero ? TimeSpan.Zero : diff;
+            }
+        }
+
+        var raw = FirstTokenHeader(res, "Retry-After");
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) &&
+            double.IsFinite(secs))
+        {
+            return secs <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(secs);
+        }
+
+        if (res.Headers.TryGetValues("Retry-After", out var allValues))
+        {
+            var fullRaw = allValues.FirstOrDefault()?.Trim();
+            if (!string.IsNullOrEmpty(fullRaw) &&
+                DateTimeOffset.TryParse(
+                    fullRaw,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var dt))
+            {
+                var diff = dt - refTime;
+                return diff < TimeSpan.Zero ? TimeSpan.Zero : diff;
+            }
+        }
+
+        return null;
     }
 
     private static bool IsSameOrigin(Uri a, Uri b)
@@ -769,7 +944,7 @@ public sealed class ThoonClient : IDisposable
     public static bool IsTrustedUrl(string? rawUrl)
     {
         if (string.IsNullOrWhiteSpace(rawUrl)) return false;
-        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri)) return false;
+        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)) return false;
         if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
         if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -823,11 +998,32 @@ public sealed class ThoonClient : IDisposable
         return memory.ToArray();
     }
 
+    private static async Task<string?> ReadErrorSnippetAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var buffer = new byte[maxBytes];
+            int total = 0;
+            while (total < maxBytes)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(total, maxBytes - total), ct).ConfigureAwait(false);
+                if (read <= 0) break;
+                total += read;
+            }
+            return total == 0 ? null : Encoding.UTF8.GetString(buffer, 0, total);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static ThoonSkew? ReadSkew(HttpResponseMessage res)
     {
-        var min = FirstHeaderValue(res, "X-Thoon-Min-Version");
-        var status = FirstHeaderValue(res, "X-Thoon-Skew-Status");
-        var offeredRaw = FirstHeaderValue(res, "X-Thoon-Offered");
+        var min = FirstTokenHeader(res, "X-Thoon-Min-Version");
+        var status = FirstTokenHeader(res, "X-Thoon-Skew-Status");
+        var offeredRaw = FirstTokenHeader(res, "X-Thoon-Offered");
         bool? offered = offeredRaw switch
         {
             "1" => true,
@@ -838,11 +1034,31 @@ public sealed class ThoonClient : IDisposable
         return new ThoonSkew(min, status, offered);
     }
 
-    private static string? ReadETag(HttpResponseMessage res) =>
-        res.Headers.ETag?.ToString() ?? FirstHeaderValue(res, "ETag");
+    private static string? ReadETag(HttpResponseMessage res)
+    {
+        var raw = res.Headers.ETag?.ToString() ?? FirstHeaderValue(res, "ETag");
+        var trimmed = raw?.Trim();
+        return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+    }
 
     private static string? FirstHeaderValue(HttpResponseMessage res, string name) =>
         res.Headers.TryGetValues(name, out var values) ? values.FirstOrDefault() : null;
+
+    private static string? FirstTokenHeader(HttpResponseMessage res, string name)
+    {
+        if (!res.Headers.TryGetValues(name, out var values)) return null;
+        foreach (var raw in values)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            foreach (var part in raw.Split(','))
+            {
+                var trimmed = part.Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                    return trimmed;
+            }
+        }
+        return null;
+    }
 
     private static async Task<ThoonManualUpdateDetails?> ReadManualUpdateDetailsAsync(
         HttpResponseMessage res,
@@ -888,7 +1104,7 @@ public sealed class ThoonClient : IDisposable
         }
     }
 
-    public static ThoonAsset? SelectAsset(IEnumerable<ThoonAsset> assets, string platform, string arch)
+    public static ThoonAsset? SelectAsset(IEnumerable<ThoonAsset> assets, string? platform, string? arch)
     {
         var normPlatform = NormalizePlatform(platform);
         var normArch = NormalizeArch(arch);
@@ -896,6 +1112,7 @@ public sealed class ThoonClient : IDisposable
         ThoonAsset? Pick(string component)
         {
             var matching = assets.Where(a =>
+                a is not null &&
                 a.Kind == "full" &&
                 (a.Component ?? "main") == component &&
                 (NormalizePlatform(a.Platform) == normPlatform || NormalizePlatform(a.Platform) == "any")).ToList();
@@ -905,19 +1122,24 @@ public sealed class ThoonClient : IDisposable
         return Pick("main") ?? Pick("cli");
     }
 
-    public static string NormalizePlatform(string value) =>
-        value.Trim().ToLowerInvariant() switch
+    public static string NormalizePlatform(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "any";
+        return value.Trim().ToLowerInvariant() switch
         {
             "macos" or "osx" or "mac" or "darwin" => "darwin",
-            "win32" or "win" or "windows" => "windows",
+            "win32" or "win64" or "win" or "windows" => "windows",
             "linux" => "linux",
             "ios" => "ios",
             "android" => "android",
             var other => other,
         };
+    }
 
-    public static string NormalizeArch(string value) =>
-        value.Trim().ToLowerInvariant() switch
+    public static string NormalizeArch(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "universal";
+        return value.Trim().ToLowerInvariant() switch
         {
             "arm64" or "arm64e" or "aarch64" => "aarch64",
             "amd64" or "x64" or "x86-64" or "x86_64" => "x86_64",
@@ -926,6 +1148,7 @@ public sealed class ThoonClient : IDisposable
             "universal" => "universal",
             var other => other,
         };
+    }
 
     private static string DetectPlatform()
     {
